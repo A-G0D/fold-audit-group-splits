@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import lab
+import upgrade
 import verify
 
 VERSION, SALT, NF, ROLE = "flow-1", "flow-v1", 5, "fffvt"  # fold -> fit/validation/test
@@ -242,6 +243,7 @@ tr.win{background:#e7f6ec;font-weight:600}
 <div><button id="exportData" type="button" class="alt" disabled>Export JSON</button></div>
 <div><label for="replayFile">Replay exported JSON</label><input id="replayFile" type="file" accept=".json,application/json"></div></div></section>
 <section class="card"><h2>Result</h2><p id="resultSummary" role="status" aria-live="polite">Loading...</p>
+<p id="srcStatus" class="small"></p>
 <div class="scroll"><table><caption class="small">Candidates (validation balanced accuracy, serialized size)</caption>
 <thead><tr><th scope="col">Artifact</th><th scope="col">Features</th><th scope="col">Bytes</th><th scope="col">Val BA</th><th scope="col">Status</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section class="card"><h2>Replay check</h2><p id="replayOut" role="status" aria-live="polite" class="small">No file replayed yet.</p></section>
@@ -250,7 +252,7 @@ const $=i=>document.getElementById(i),DEMO=[["sonar",120],["sonar",20],["banknot
 let cur=null,di=0,busy=false;
 const pc=x=>(100*x).toFixed(1)+"%";
 function cell(tr,t){const td=document.createElement("td");td.textContent=t;tr.appendChild(td)}
-function show(r,tag){cur=r;$("exportData").disabled=false;const m=r.metrics,k=r.model;
+function show(r,tag){cur=r;$("exportData").disabled=false;const m=r.metrics,k=r.model;$("srcStatus").textContent="Source sha256 "+r.source.raw_sha256.slice(0,12)+", "+r.source.rows+" rows, "+r.source.groups+" groups. Grouped split rows f/v/t: "+["f","v","t"].map(x=>r.split.rows[x]).join("/")+(r.split.disjoint?", disjoint.":", NOT disjoint.");
  $("resultSummary").textContent=(tag||"")+(r.status==="rejected"?"Rejected: "+r.reason+".":
   r.dataset+" at "+r.budget+" B: "+(k.kind==="f32"?"full float32 artifact":"int8 sparse artifact with "+k.F+" features")+", "+k.bytes+" B, selected by validation balanced accuracy "+pc(m.validation_ba)+". Heldout test "+pc(m.test_ba)+"; grouped OOF "+pc(m.oof_ba)+".");
  const tb=$("rows");tb.textContent="";
@@ -276,13 +278,15 @@ $("replayFile").onchange=async e=>{const f=e.target.files[0],o=$("replayOut");e.
  if(f.size>65536){o.textContent="Rejected: file larger than 64 KiB.";return}
  o.textContent="Replaying (retraining on the server)...";
  try{const x=await fetch("/api/replay",{method:"POST",headers:{"Content-Type":"application/json"},body:await f.text()}),j=await x.json();
-  o.textContent=j.ok?"Replay verified: rerun matched every field (digest "+j.digest.slice(0,16)+").":"Replay REJECTED: "+(j.error||"differs in: "+j.mismatch.join(", "))}
+  o.textContent=(j.ok?"Replay verified: rerun matched every field (digest "+j.digest.slice(0,16)+").":"Replay REJECTED: "+(j.error||"differs in: "+(j.mismatch||[]).join(", ")))+(j.lineage&&j.ok?" Lineage: "+j.lineage.summary:"")}
  catch(err){o.textContent="Replay failed: "+err.message}};
 load("ionosphere",256);
 </script></body></html>"""
 
 
 class H(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, *a):
         pass
 
@@ -313,6 +317,16 @@ class H(BaseHTTPRequestHandler):
             self.out(500, {"error": str(e)})
 
     def do_POST(self):
+        if urlsplit(self.path).path != "/api/replay":
+            return self.out(404, {"error": "not found"})
+        code, obj = upgrade.handle(self.headers, self.rfile, replay,
+                                   lambda n: upgrade.lineage(n, verify.load, split, SALT, ROLE),
+                                   verify.SPECS, decode, BMAX)
+        if code in (400, 411, 413, 415):
+            self.close_connection = True
+        self.out(code, obj)
+
+    def _legacy_post(self):
         if urlsplit(self.path).path != "/api/replay":
             return self.out(404, {"error": "not found"})
         try:
